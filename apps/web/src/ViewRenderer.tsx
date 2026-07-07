@@ -1,5 +1,5 @@
 import { isUiSpec, type UiSpec } from "@reflow/core";
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 interface Props {
   spec: unknown;
@@ -49,13 +49,12 @@ function renderNode(node: UiSpec, dispatch: Props["dispatch"], key: string): Rea
       );
     case "input":
       return (
-        <input
+        <SyncedInput
           key={key}
-          data-testid={testid}
-          className="rv-input"
+          testid={testid}
           value={asText(p["value"])}
           placeholder={typeof p["placeholder"] === "string" ? p["placeholder"] : undefined}
-          onChange={(ev) => dispatch(p["action"], ev.target.value)}
+          onValue={(v) => dispatch(p["action"], v)}
         />
       );
     case "checkbox":
@@ -94,6 +93,43 @@ function renderNode(node: UiSpec, dispatch: Props["dispatch"], key: string): Rea
         </div>
       );
   }
+}
+
+/** Text input that stays locally editable while focused (engine state round-trips
+ * through the hub, so a plain controlled input would fight the network echo). */
+function SyncedInput({
+  value,
+  onValue,
+  testid,
+  placeholder,
+}: {
+  value: string;
+  onValue: (v: string) => void;
+  testid?: string;
+  placeholder?: string;
+}): JSX.Element {
+  const [draft, setDraft] = useState(value);
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!focused.current) setDraft(value);
+  }, [value]);
+  return (
+    <input
+      data-testid={testid}
+      className="rv-input"
+      value={draft}
+      placeholder={placeholder}
+      onFocus={() => (focused.current = true)}
+      onBlur={() => {
+        focused.current = false;
+        setDraft(value);
+      }}
+      onChange={(ev) => {
+        setDraft(ev.target.value);
+        onValue(ev.target.value);
+      }}
+    />
+  );
 }
 
 function asText(v: unknown): string {

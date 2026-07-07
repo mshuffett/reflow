@@ -1,58 +1,82 @@
-import { Engine, LocalStorageAdapter } from "@reflow/core";
+import type { EdgeSpec, NodeSpec, UiSpec } from "@reflow/core";
 import { useSyncExternalStore } from "react";
-import { seedGraph } from "./seed";
 
-const GRAPH_KEY = "reflow:graph";
+/** The engine lives in the hub (apps/server); the browser is a thin client.
+ * State arrives over SSE as ready-to-render payloads; edits go back as ops. */
 
-/** Single engine instance bridged to React via a version counter. */
+export interface NodeView {
+  id: string;
+  spec: NodeSpec;
+  value: string;
+  uiSpec: UiSpec | null;
+  error: string | null;
+}
+
+interface StatePayload {
+  nodes: NodeView[];
+  edges: EdgeSpec[];
+  implicitDeps: { from: string; to: string }[];
+  functionNames: string[];
+}
+
 class Store {
-  readonly engine: Engine;
+  nodes = new Map<string, NodeView>();
+  order: string[] = [];
+  edges: EdgeSpec[] = [];
+  implicitDeps: { from: string; to: string }[] = [];
+  connected = false;
+
   private version = 0;
   private listeners = new Set<() => void>();
-  private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
-    this.engine = new Engine({ adapter: new LocalStorageAdapter() });
-    const raw = localStorage.getItem(GRAPH_KEY);
-    let loaded = false;
-    if (raw) {
-      try {
-        this.engine.loadGraph(JSON.parse(raw));
-        loaded = true;
-      } catch {
-        loaded = false;
+    void this.refresh();
+    const es = new EventSource("/api/events");
+    es.onmessage = (ev) => this.apply(JSON.parse(ev.data as string) as StatePayload);
+    es.onerror = () => {
+      if (this.connected) {
+        this.connected = false;
+        this.bump();
       }
-    }
-    if (!loaded) seedGraph(this.engine);
-    this.engine.flush();
-    this.engine.onChange(() => this.bump());
-    window.addEventListener("beforeunload", () => this.engine.flushPersistence());
+    };
   }
 
-  /** All structural edits go through here so the graph doc auto-saves. */
-  mutate(fn: (engine: Engine) => void): void {
-    fn(this.engine);
-    this.engine.flush();
-    this.scheduleGraphSave();
+  async refresh(): Promise<void> {
+    try {
+      const res = await fetch("/api/state");
+      if (res.ok) this.apply((await res.json()) as StatePayload);
+    } catch {
+      // hub not up yet — SSE reconnect will recover
+    }
+  }
+
+  private apply(s: StatePayload): void {
+    this.nodes = new Map(s.nodes.map((n) => [n.id, n]));
+    this.order = s.nodes.map((n) => n.id);
+    this.edges = s.edges;
+    this.implicitDeps = s.implicitDeps;
+    this.connected = true;
     this.bump();
   }
 
+  node(id: string): NodeView | undefined {
+    return this.nodes.get(id);
+  }
+
+  op(body: Record<string, unknown>): void {
+    void fetch("/api/op", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).catch(() => {});
+  }
+
   dispatch(action: unknown, payload?: unknown): void {
-    this.engine.dispatch(action, payload);
-    this.engine.flush();
+    this.op({ op: "dispatch", action, payload });
   }
 
   resetToDemo(): void {
-    localStorage.removeItem(GRAPH_KEY);
-    localStorage.removeItem("reflow:vars");
-    location.reload();
-  }
-
-  private scheduleGraphSave(): void {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => {
-      localStorage.setItem(GRAPH_KEY, JSON.stringify(this.engine.toJSON()));
-    }, 150);
+    this.op({ op: "reset" });
   }
 
   private bump(): void {
@@ -70,7 +94,6 @@ class Store {
 
 export const store = new Store();
 
-/** Re-render subscribers whenever the engine changes anything. */
 export function useEngineVersion(): number {
   return useSyncExternalStore(store.subscribe, store.getVersion);
 }

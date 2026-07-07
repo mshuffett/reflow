@@ -1,25 +1,24 @@
-import { formatValue } from "@reflow/core";
 import { useState } from "react";
-import { store, useEngineVersion } from "./store";
+import { store, useEngineVersion, type NodeView } from "./store";
+import { ViewRenderer } from "./ViewRenderer";
 
-/** Notebook mode: every expr node in the graph, as an editable cell. */
+/** Notebook mode: every expr node in the graph, as an editable cell. Cells whose
+ * value is a UI spec render it inline (toggleable to the raw value). */
 export function Notebook(): JSX.Element {
   useEngineVersion();
-  const e = store.engine;
-  const cells = e
-    .nodeIds()
-    .map((id) => e.getNode(id)!)
-    .filter((n) => n.type === "expr");
+  const cells = store.order
+    .map((id) => store.node(id)!)
+    .filter((n) => n.spec.type === "expr");
 
   return (
     <div className="notebook" data-testid="notebook">
-      {cells.map((spec) => (
-        <Cell key={spec.id} id={spec.id} />
+      {cells.map((view) => (
+        <Cell key={view.id} view={view} />
       ))}
       <button
         className="add-cell"
         data-testid="add-cell"
-        onClick={() => store.mutate((eng) => eng.addCell("newCell = 0"))}
+        onClick={() => store.op({ op: "addCell", text: "newCell = 0" })}
       >
         + Add cell
       </button>
@@ -27,24 +26,19 @@ export function Notebook(): JSX.Element {
   );
 }
 
-function cellText(id: string): string {
-  const spec = store.engine.getNode(id);
-  if (!spec) return "";
-  const code = String(spec.params["code"] ?? "");
-  return spec.name ? `${spec.name} = ${code}` : code;
+function cellText(view: NodeView): string {
+  const code = String(view.spec.params["code"] ?? "");
+  return view.spec.name ? `${view.spec.name} = ${code}` : code;
 }
 
-function Cell({ id }: { id: string }): JSX.Element {
-  useEngineVersion();
-  const e = store.engine;
+function Cell({ view }: { view: NodeView }): JSX.Element {
   const [draft, setDraft] = useState<string | null>(null);
-  const text = draft ?? cellText(id);
-  const error = e.getError(id);
-  const value = error ? null : e.getOutput(id);
+  const [showRaw, setShowRaw] = useState(false);
+  const text = draft ?? cellText(view);
 
   const commit = (): void => {
-    if (draft !== null && draft !== cellText(id)) {
-      store.mutate((eng) => eng.updateCell(id, draft));
+    if (draft !== null && draft !== cellText(view)) {
+      store.op({ op: "updateCell", id: view.id, text: draft });
     }
     setDraft(null);
   };
@@ -67,22 +61,36 @@ function Cell({ id }: { id: string }): JSX.Element {
             }
           }}
         />
+        {view.uiSpec && !view.error && (
+          <button
+            className="cell-toggle"
+            data-testid="cell-toggle"
+            title={showRaw ? "Show rendered UI" : "Show raw value"}
+            onClick={() => setShowRaw((v) => !v)}
+          >
+            {showRaw ? "ui" : "{}"}
+          </button>
+        )}
         <button
           className="cell-delete"
           data-testid="cell-delete"
           title="Delete cell"
-          onClick={() => store.mutate((eng) => eng.removeNode(id))}
+          onClick={() => store.op({ op: "removeNode", id: view.id })}
         >
           ×
         </button>
       </div>
-      {error ? (
+      {view.error ? (
         <div className="cell-error" data-testid="cell-error">
-          {error}
+          {view.error}
+        </div>
+      ) : view.uiSpec && !showRaw ? (
+        <div className="cell-ui" data-testid="cell-ui">
+          <ViewRenderer spec={view.uiSpec} dispatch={(a, p) => store.dispatch(a, p)} />
         </div>
       ) : (
         <div className="cell-value" data-testid="cell-value">
-          {formatValue(value, 500)}
+          {view.value}
         </div>
       )}
     </div>

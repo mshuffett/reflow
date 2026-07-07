@@ -1,4 +1,4 @@
-import { formatValue, getNodeType } from "@reflow/core";
+import { getNodeType } from "@reflow/core";
 import {
   Background,
   Controls,
@@ -14,9 +14,10 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { store, useEngineVersion } from "./store";
+import { useCallback, useEffect, useState } from "react";
 import { Inspector } from "./Inspector";
+import { store, useEngineVersion } from "./store";
+import { ViewRenderer } from "./ViewRenderer";
 
 const PALETTE = [
   "expr",
@@ -38,23 +39,23 @@ const PALETTE = [
   "var.get",
   "call",
   "while",
+  "llm",
 ];
 
 type RfNode = Node<{ label: string }>;
 
 function buildNodes(): RfNode[] {
-  const e = store.engine;
   let autoIdx = 0;
-  return e.nodeIds().map((id) => {
-    const spec = e.getNode(id)!;
-    const position = spec.position ?? { x: 60 + (autoIdx % 4) * 260, y: 60 + Math.floor(autoIdx++ / 4) * 160 };
+  return store.order.map((id) => {
+    const spec = store.node(id)!.spec;
+    const position =
+      spec.position ?? { x: 60 + (autoIdx % 4) * 260, y: 60 + Math.floor(autoIdx++ / 4) * 160 };
     return { id, type: "reflow", position, data: { label: id } };
   });
 }
 
 function buildEdges(): Edge[] {
-  const e = store.engine;
-  const explicit: Edge[] = e.edgeList().map((ed) => ({
+  const explicit: Edge[] = store.edges.map((ed) => ({
     id: ed.id,
     source: ed.from,
     sourceHandle: ed.fromPort,
@@ -62,7 +63,7 @@ function buildEdges(): Edge[] {
     targetHandle: ed.toPort,
     className: "rf-explicit",
   }));
-  const implicit: Edge[] = e.implicitDepEdges().map((d) => ({
+  const implicit: Edge[] = store.implicitDeps.map((d) => ({
     id: `imp:${d.from}->${d.to}`,
     source: d.from,
     sourceHandle: "out",
@@ -77,12 +78,11 @@ function buildEdges(): Edge[] {
 
 function ReflowNode({ id, selected }: NodeProps): JSX.Element {
   useEngineVersion();
-  const e = store.engine;
-  const spec = e.getNode(id);
-  if (!spec) return <div />;
+  const [showRaw, setShowRaw] = useState(false);
+  const view = store.node(id);
+  if (!view) return <div />;
+  const spec = view.spec;
   const def = getNodeType(spec.type);
-  const error = e.getError(id);
-  const value = error ? null : e.getOutput(id);
   const summary =
     spec.type === "expr"
       ? String(spec.params["code"] ?? "")
@@ -92,22 +92,47 @@ function ReflowNode({ id, selected }: NodeProps): JSX.Element {
           ? String(spec.params["name"] ?? "?") + (spec.params["persistent"] ? " (persistent)" : "")
           : spec.type === "call"
             ? `${spec.params["fn"] ?? "?"}(…)`
-            : "";
+            : spec.type === "llm"
+              ? String(spec.params["model"] ?? "llm")
+              : "";
+  const renderUi = view.uiSpec && !view.error && !showRaw;
 
   return (
-    <div className={`rfnode${selected ? " selected" : ""}${error ? " has-error" : ""}`} data-testid={`node-${id}`}>
+    <div
+      className={`rfnode${selected ? " selected" : ""}${view.error ? " has-error" : ""}${renderUi ? " has-ui" : ""}`}
+      data-testid={`node-${id}`}
+    >
       <div className="rfnode-head">
         <span className="rfnode-type">{def?.label ?? spec.type}</span>
         {spec.name && <span className="rfnode-name">{spec.name}</span>}
+        {view.uiSpec && !view.error && (
+          <button
+            className="rfnode-toggle nodrag"
+            data-testid={`node-toggle-${id}`}
+            title={showRaw ? "Show rendered UI" : "Show raw value"}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              setShowRaw((v) => !v);
+            }}
+          >
+            {showRaw ? "ui" : "{}"}
+          </button>
+        )}
       </div>
-      {summary && <div className="rfnode-summary">{summary.length > 60 ? summary.slice(0, 59) + "…" : summary}</div>}
-      {error ? (
+      {!renderUi && summary && (
+        <div className="rfnode-summary">{summary.length > 60 ? summary.slice(0, 59) + "…" : summary}</div>
+      )}
+      {view.error ? (
         <div className="rfnode-error" data-testid={`node-error-${id}`}>
-          {error.length > 80 ? error.slice(0, 79) + "…" : error}
+          {view.error.length > 80 ? view.error.slice(0, 79) + "…" : view.error}
+        </div>
+      ) : renderUi ? (
+        <div className="rfnode-ui nodrag nowheel" data-testid={`node-ui-${id}`}>
+          <ViewRenderer spec={view.uiSpec} dispatch={(a, p) => store.dispatch(a, p)} />
         </div>
       ) : (
         <div className="rfnode-value" data-testid={`node-value-${id}`}>
-          {formatValue(value, 80)}
+          {view.value.length > 80 ? view.value.slice(0, 79) + "…" : view.value}
         </div>
       )}
       {(def?.inputs ?? []).map((port, i) => (
@@ -140,8 +165,6 @@ export function Canvas(): JSX.Element {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [paletteType, setPaletteType] = useState("expr");
 
-  // Reconcile React Flow state with the engine whenever anything changes,
-  // preserving in-flight drag positions from RF's own state.
   useEffect(() => {
     setNodes((prev) => {
       const prevById = new Map(prev.map((n) => [n.id, n]));
@@ -155,20 +178,21 @@ export function Canvas(): JSX.Element {
 
   const onConnect = useCallback((conn: Connection) => {
     if (!conn.source || !conn.target || !conn.targetHandle) return;
-    store.mutate((e) =>
-      e.addEdge({
+    store.op({
+      op: "addEdge",
+      edge: {
         id: `e_${Math.random().toString(36).slice(2, 10)}`,
         from: conn.source,
         fromPort: conn.sourceHandle ?? "out",
         to: conn.target,
-        toPort: conn.targetHandle!,
-      }),
-    );
+        toPort: conn.targetHandle,
+      },
+    });
   }, []);
 
   const addNode = useCallback(() => {
     const id = `n_${Math.random().toString(36).slice(2, 10)}`;
-    const count = store.engine.nodeIds().length;
+    const count = store.order.length;
     const params: Record<string, unknown> =
       paletteType === "expr"
         ? { code: "1 + 1" }
@@ -182,22 +206,22 @@ export function Canvas(): JSX.Element {
                 ? { init: 0, cond: "state < 10", body: "state + 1" }
                 : paletteType === "call"
                   ? { fn: "" }
-                  : {};
-    store.mutate((e) =>
-      e.addNode({
+                  : paletteType === "llm"
+                    ? { prompt: "Say hello" }
+                    : {};
+    store.op({
+      op: "addNode",
+      spec: {
         id,
         type: paletteType,
         params,
         position: { x: 120 + (count % 5) * 60, y: 120 + (count % 7) * 40 },
-      }),
-    );
+      },
+    });
     setSelectedId(id);
   }, [paletteType]);
 
-  const inspectorSpec = useMemo(
-    () => (selectedId ? store.engine.getNode(selectedId) : undefined),
-    [selectedId, version],
-  );
+  const inspectorView = selectedId ? store.node(selectedId) : undefined;
 
   return (
     <div className="canvas-wrap" data-testid="canvas">
@@ -226,19 +250,15 @@ export function Canvas(): JSX.Element {
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
           onNodeDragStop={(_ev, node) =>
-            store.mutate((e) => e.setNodePosition(node.id, { x: node.position.x, y: node.position.y }))
+            store.op({ op: "setPosition", id: node.id, position: { x: node.position.x, y: node.position.y } })
           }
           onNodesDelete={(deleted) => {
-            store.mutate((e) => {
-              for (const n of deleted) e.removeNode(n.id);
-            });
+            for (const n of deleted) store.op({ op: "removeNode", id: n.id });
             setSelectedId(null);
           }}
-          onEdgesDelete={(deleted) =>
-            store.mutate((e) => {
-              for (const ed of deleted) if (!ed.id.startsWith("imp:")) e.removeEdge(ed.id);
-            })
-          }
+          onEdgesDelete={(deleted) => {
+            for (const ed of deleted) if (!ed.id.startsWith("imp:")) store.op({ op: "removeEdge", id: ed.id });
+          }}
           onNodeClick={(_ev, node) => setSelectedId(node.id)}
           onPaneClick={() => setSelectedId(null)}
           fitView
@@ -249,7 +269,7 @@ export function Canvas(): JSX.Element {
           <Controls />
           <MiniMap pannable zoomable />
         </ReactFlow>
-        {inspectorSpec && <Inspector spec={inspectorSpec} />}
+        {inspectorView && <Inspector view={inspectorView} />}
       </div>
     </div>
   );

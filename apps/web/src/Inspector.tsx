@@ -1,9 +1,9 @@
-import type { NodeSpec } from "@reflow/core";
 import { useEffect, useState } from "react";
-import { store } from "./store";
+import { store, type NodeView } from "./store";
 
 /** Right-hand panel for editing the selected canvas node. */
-export function Inspector({ spec }: { spec: NodeSpec }): JSX.Element {
+export function Inspector({ view }: { view: NodeView }): JSX.Element {
+  const spec = view.spec;
   return (
     <div className="inspector" data-testid="inspector">
       <div className="inspector-title">
@@ -14,7 +14,7 @@ export function Inspector({ spec }: { spec: NodeSpec }): JSX.Element {
         <Field
           testid="inspector-name"
           value={spec.name ?? ""}
-          onCommit={(v) => store.mutate((e) => e.renameNode(spec.id, v.trim() || null))}
+          onCommit={(v) => store.op({ op: "renameNode", id: spec.id, name: v.trim() || null })}
         />
       </label>
       {spec.type === "expr" && (
@@ -24,7 +24,7 @@ export function Inspector({ spec }: { spec: NodeSpec }): JSX.Element {
             testid="inspector-code"
             multiline
             value={String(spec.params["code"] ?? "")}
-            onCommit={(v) => store.mutate((e) => e.updateNodeParams(spec.id, { code: v }))}
+            onCommit={(v) => store.op({ op: "updateNodeParams", id: spec.id, params: { code: v } })}
           />
         </label>
       )}
@@ -35,7 +35,7 @@ export function Inspector({ spec }: { spec: NodeSpec }): JSX.Element {
             <Field
               testid="inspector-varname"
               value={String(spec.params["name"] ?? "")}
-              onCommit={(v) => store.mutate((e) => e.updateNodeParams(spec.id, { name: v }))}
+              onCommit={(v) => store.op({ op: "updateNodeParams", id: spec.id, params: { name: v } })}
             />
           </label>
           <label className="inspector-check">
@@ -44,7 +44,7 @@ export function Inspector({ spec }: { spec: NodeSpec }): JSX.Element {
               data-testid="inspector-persistent"
               checked={!!spec.params["persistent"]}
               onChange={(ev) =>
-                store.mutate((e) => e.updateNodeParams(spec.id, { persistent: ev.target.checked }))
+                store.op({ op: "updateNodeParams", id: spec.id, params: { persistent: ev.target.checked } })
               }
             />
             persistent
@@ -60,7 +60,7 @@ export function Inspector({ spec }: { spec: NodeSpec }): JSX.Element {
           onCommit={(v) => {
             try {
               const params = JSON.parse(v) as Record<string, unknown>;
-              store.mutate((e) => e.updateNodeParams(spec.id, params));
+              store.op({ op: "updateNodeParams", id: spec.id, params });
             } catch {
               // invalid JSON — ignore commit
             }
@@ -70,7 +70,7 @@ export function Inspector({ spec }: { spec: NodeSpec }): JSX.Element {
       <button
         className="inspector-delete"
         data-testid="inspector-delete"
-        onClick={() => store.mutate((e) => e.removeNode(spec.id))}
+        onClick={() => store.op({ op: "removeNode", id: spec.id })}
       >
         Delete node
       </button>

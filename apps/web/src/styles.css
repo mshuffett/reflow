@@ -392,3 +392,45 @@ textarea,
   padding: 6px;
   cursor: pointer;
 }
+
+/* ---- inline UI rendering (nodes/cells toggle to their UI) ---- */
+.cell-ui {
+  border-top: 1px solid var(--border);
+  padding: 12px 14px;
+}
+.cell-toggle,
+.rfnode-toggle {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 6px;
+  font-size: 10px;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+.cell-toggle:hover,
+.rfnode-toggle:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.cell-toggle {
+  align-self: flex-start;
+  margin: 10px 4px 0 0;
+}
+.rfnode.has-ui {
+  max-width: 360px;
+  min-width: 240px;
+}
+.rfnode-ui {
+  margin-top: 8px;
+  cursor: default;
+}
+.conn-status {
+  color: var(--muted);
+  font-size: 12px;
+}
+.hub-missing {
+  padding: 60px 20px;
+  text-align: center;
+  color: var(--muted);
+}
