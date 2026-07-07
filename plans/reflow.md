@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 updated: 2026-07-07
 ---
 
@@ -47,3 +47,9 @@ pnpm monorepo. core: TS + vitest. web: Vite + React 18 + @xyflow/react + Playwri
 
 ## Progress log
 - 2026-07-07: repo scaffolded; tasks #1–#7 created (this file = plan of record).
+- 2026-07-07: DONE. Core engine + language (88 vitest green, incl. TM + Rule 110 vs JS
+  references, persistence round-trip, ~560k node updates/sec). Web app with notebook +
+  canvas + live React view (9 Playwright e2e green, 3 consecutive stable runs).
+  Key design decisions recorded in README. Notable fixes: stranded dirty flags on cycle
+  members; deferred (lambda-body) deps for mutual recursion; lazy `if` in function
+  graphs so call-node recursion bottoms out; flushPersistence flushes computation first.
