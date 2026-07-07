@@ -175,6 +175,7 @@ export class Engine {
     if (this.edges.has(edge.id)) throw new Error(`Edge '${edge.id}' already exists`);
     if (!this.nodes.has(edge.from) || !this.nodes.has(edge.to))
       throw new Error(`Edge '${edge.id}' references a missing node`);
+    if (edge.from === edge.to) throw new Error("Cannot connect a node to itself");
     this.edges.set(edge.id, edge);
     let into = this.edgesInto.get(edge.to);
     if (!into) this.edgesInto.set(edge.to, (into = new Map()));
@@ -305,6 +306,15 @@ export class Engine {
 
   functionNames(): string[] {
     return [...this.functions.keys()];
+  }
+
+  /** Name-based (implicit) dependency edges between cells, for canvas display. */
+  implicitDepEdges(): { from: string; to: string }[] {
+    const out: { from: string; to: string }[] = [];
+    for (const rt of this.nodes.values()) {
+      for (const dep of rt.nodeDeps) out.push({ from: dep, to: rt.spec.id });
+    }
+    return out;
   }
 
   private lookup(idOrName: string): RtNode | undefined {
