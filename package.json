@@ -1,0 +1,13 @@
+{
+  "name": "reflow",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@11.8.0",
+  "scripts": {
+    "test": "pnpm -r --filter @reflow/core test",
+    "bench": "pnpm --filter @reflow/core bench",
+    "dev": "pnpm --filter @reflow/web dev",
+    "build": "pnpm -r build",
+    "e2e": "pnpm --filter @reflow/web e2e"
+  }
+}
