@@ -3,6 +3,7 @@ export { EvalError, evaluate, type NameResolver } from "./expr/eval.ts";
 export {
   type Ast,
   freeVars,
+  freeVarsDetailed,
   ParseError,
   parseCellText,
   parseExpr,

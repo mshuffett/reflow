@@ -349,50 +349,67 @@ export function parseExpr(src: string): Ast {
 
 /** Free identifiers of an expression (references not bound by an enclosing lambda). */
 export function freeVars(ast: Ast): Set<string> {
-  const free = new Set<string>();
-  walk(ast, new Set());
+  return new Set(freeVarsDetailed(ast).keys());
+}
+
+/**
+ * Free identifiers classified by when they are read:
+ * - 'strict': read while computing the expression's value
+ * - 'deferred': only referenced inside lambda bodies — resolved at call time,
+ *   so they don't create definition-order (topological) dependencies.
+ * A name seen both ways is 'strict'.
+ */
+export function freeVarsDetailed(ast: Ast): Map<string, "strict" | "deferred"> {
+  const free = new Map<string, "strict" | "deferred">();
+  walk(ast, new Set(), 0);
   return free;
 
-  function walk(node: Ast, bound: Set<string>): void {
+  function note(name: string, depth: number): void {
+    const mode = depth > 0 ? "deferred" : "strict";
+    const prev = free.get(name);
+    if (prev !== "strict") free.set(name, prev === undefined ? mode : mode === "strict" ? "strict" : prev);
+  }
+
+  function walk(node: Ast, bound: Set<string>, depth: number): void {
     switch (node.kind) {
       case "ident":
-        if (!bound.has(node.name)) free.add(node.name);
+        if (!bound.has(node.name)) note(node.name, depth);
         return;
       case "lambda": {
         const inner = new Set(bound);
         for (const p of node.params) inner.add(p);
-        walk(node.body, inner);
+        walk(node.body, inner, depth + 1);
         return;
       }
       case "array":
-        for (const it of node.items) walk(it, bound);
+        for (const it of node.items) walk(it, bound, depth);
         return;
       case "object":
-        for (const e of node.entries) walk(e.value, bound);
+        for (const e of node.entries) walk(e.value, bound, depth);
         return;
       case "unary":
-        walk(node.operand, bound);
+        walk(node.operand, bound, depth);
         return;
       case "binary":
       case "logic":
-        walk(node.left, bound);
-        walk(node.right, bound);
+        walk(node.left, bound, depth);
+        walk(node.right, bound, depth);
         return;
       case "ternary":
-        walk(node.cond, bound);
-        walk(node.then, bound);
-        walk(node.else, bound);
+        walk(node.cond, bound, depth);
+        walk(node.then, bound, depth);
+        walk(node.else, bound, depth);
         return;
       case "call":
-        walk(node.callee, bound);
-        for (const a of node.args) walk(a, bound);
+        walk(node.callee, bound, depth);
+        for (const a of node.args) walk(a, bound, depth);
         return;
       case "member":
-        walk(node.object, bound);
+        walk(node.object, bound, depth);
         return;
       case "index":
-        walk(node.object, bound);
-        walk(node.index, bound);
+        walk(node.object, bound, depth);
+        walk(node.index, bound, depth);
         return;
       default:
         return; // literals

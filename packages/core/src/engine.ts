@@ -1,5 +1,5 @@
 import { EvalError, evaluate, type NameResolver } from "./expr/eval.ts";
-import { type Ast, freeVars, parseCellText, parseExpr } from "./expr/parser.ts";
+import { type Ast, freeVarsDetailed, parseCellText, parseExpr } from "./expr/parser.ts";
 import { getNodeType } from "./nodetypes.ts";
 import { isAction, STDLIB, type SetAction } from "./stdlib.ts";
 import type { ComputeCtx, EdgeSpec, FunctionSpec, GraphSpec, NodeSpec } from "./types.ts";
@@ -85,6 +85,8 @@ export class Engine {
   private nameToId = new Map<string, string>();
   /** variable/unresolved name -> subscribed node ids */
   private varSubs = new Map<string, Set<string>>();
+  /** targetNodeId -> nodes whose lambdas reference it late-bound (no topo edge). */
+  private deferredSubs = new Map<string, Set<string>>();
   private functions = new Map<string, PreparedFn>();
   /** nodeId -> direct dependents (explicit edges + name references) */
   private downstreamMap = new Map<string, Set<string>>();
@@ -135,6 +137,7 @@ export class Engine {
       if (e.from === id || e.to === id) this.removeEdgeInternal(e.id);
     }
     this.unsubscribeVars(id);
+    this.deferredSubs.delete(id);
     const name = rt.spec.name;
     this.nodes.delete(id);
     if (name) this.nameChanged(name);
@@ -329,6 +332,7 @@ export class Engine {
     this.edgesInto.clear();
     this.nameToId.clear();
     this.varSubs.clear();
+    this.deferredSubs.clear();
     this.functions.clear();
     this.dirtySet.clear();
     for (const f of spec.functions ?? []) this.defineFunction(f);
@@ -371,11 +375,20 @@ export class Engine {
         // init expression free vars still resolve (stdlib only at compute time)
         return;
       }
-      for (const fv of freeVars(ast)) {
+      for (const [fv, mode] of freeVarsDetailed(ast)) {
         rt.freeNames.add(fv);
         const targetId = this.nameToId.get(fv);
         if (targetId && targetId !== rt.spec.id) {
-          rt.nodeDeps.add(targetId);
+          if (mode === "strict") {
+            rt.nodeDeps.add(targetId); // topological dependency
+          } else {
+            // Referenced only inside lambda bodies: resolved at call time, so no
+            // ordering edge (this is what permits mutual recursion between cells).
+            // Changes still propagate via deferredSubs.
+            let subs = this.deferredSubs.get(targetId);
+            if (!subs) this.deferredSubs.set(targetId, (subs = new Set()));
+            subs.add(rt.spec.id);
+          }
         } else if (targetId === rt.spec.id) {
           // self-reference (recursive lambda) — resolved lazily, no dep edge
         } else {
@@ -404,6 +417,7 @@ export class Engine {
 
   private unsubscribeVars(nodeId: string): void {
     for (const subs of this.varSubs.values()) subs.delete(nodeId);
+    for (const subs of this.deferredSubs.values()) subs.delete(nodeId);
   }
 
   /** A binding name appeared/disappeared/moved: rebuild the name map and
@@ -530,6 +544,7 @@ export class Engine {
     this.flushing = true;
     this.stats.flushes++;
     const changed = new Set<string>();
+    const deferredVisited = new Set<string>();
     try {
       if (this.topoStale) this.rebuildTopo();
       const heap = new Heap();
@@ -559,6 +574,14 @@ export class Engine {
         if (this.recompute(rt)) {
           changed.add(rt.spec.id);
           for (const d of this.downstreamMap.get(rt.spec.id) ?? []) this.markDirty(d);
+          // Late-bound (lambda) subscribers re-run too; the per-flush visited set
+          // makes mutually recursive cells converge instead of ping-ponging.
+          for (const sub of this.deferredSubs.get(rt.spec.id) ?? []) {
+            if (!deferredVisited.has(sub)) {
+              deferredVisited.add(sub);
+              this.markDirty(sub);
+            }
+          }
         }
       }
     } finally {

@@ -151,6 +151,23 @@ describe("engine: expression cells (notebook)", () => {
     expect(e.getOutput("answer")).toBe(3628800);
   });
 
+  it("editing a lambda-only (deferred) dependency updates callers", () => {
+    const e = new Engine();
+    const helper = e.addCell("helper = x => x * 2");
+    e.addCell("results = map([1, 2, 3], x => helper(x))");
+    expect(e.getOutput("results")).toEqual([2, 4, 6]);
+    e.updateCell(helper, "helper = x => x * 10");
+    expect(e.getOutput("results")).toEqual([10, 20, 30]);
+  });
+
+  it("deferred deps self-heal regardless of definition order", () => {
+    const e = new Engine();
+    e.addCell("results = map([1, 2], x => later(x))");
+    expect(e.getError("results")).toMatch(/'later' is not defined/);
+    e.addCell("later = x => x + 100");
+    expect(e.getOutput("results")).toEqual([101, 102]);
+  });
+
   it("cells can shadow stdlib names", () => {
     const e = new Engine();
     e.addCell("len = 99");
