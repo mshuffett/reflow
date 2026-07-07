@@ -53,3 +53,11 @@ pnpm monorepo. core: TS + vitest. web: Vite + React 18 + @xyflow/react + Playwri
   Key design decisions recorded in README. Notable fixes: stranded dirty flags on cycle
   members; deferred (lambda-body) deps for mutual recursion; lazy `if` in function
   graphs so call-node recursion bottoms out; flushPersistence flushes computation first.
+- 2026-07-07 (round 2, per Michael's follow-ups): llm()/agent() async reactive builtins
+  (per-node request cache, providers via Claude Agent SDK server-side); chat implemented
+  IN Reflow cells (pvar transcript, agent() replies, can create nodes via apply_edits
+  tool); UI renders inline in nodes/cells with toggle (sidebar removed); refactored to
+  server-authoritative hub (code+data in one process, SSE mirror client) so the MCP
+  server (channels: subscribe to node outputs, get_updates long-poll, add/update cells,
+  set variables) shares the live engine. 97 core + 12 e2e + verify:mcp all green;
+  real-Claude paths spot-verified (pong; agent created triple = count * 3 live).

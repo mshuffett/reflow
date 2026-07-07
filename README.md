@@ -1,109 +1,136 @@
 # Reflow
 
-A reactive, node-based visual programming language and editor. One reactive graph,
-two synchronized views — a **notebook** of expression cells and a **canvas** of wired
-nodes — plus a live **React view** rendered from the program itself.
+A reactive, node-based visual programming language and editor — with an AI layer.
+One live reactive graph, three synchronized surfaces: a **notebook** of expression
+cells, a **canvas** of wired nodes, and **MCP channels** so Claude Code can read,
+edit, and subscribe to the same running program. Nodes whose value is a UI spec
+render **real React UI in place** — including a chat assistant that is itself
+written in Reflow cells and can create new nodes.
 
-| Notebook mode | Canvas (node) mode |
+| Notebook (cells + inline UI) | Canvas (nodes, chat rendering in-node) |
 | --- | --- |
 | ![notebook](docs/notebook.png) | ![canvas](docs/canvas.png) |
 
 ## Highlights
 
 - **Reactive engine** (`@reflow/core`): dirty-propagation scheduler over a DAG with
-  memoized outputs and equality-pruned change events. Recompute cost is **O(affected
-  subgraph)**, not graph size. Measured: a 10,000-node chain updates end-to-end in
-  ~17 ms (**≈560k node updates/sec**); a 10,000-node fanout in ~10 ms.
-- **Turing complete**: recursion via lambda cells and function subgraphs (`call` node,
-  lazy `if`), unbounded-but-guarded iteration via `while`. Verified by real programs run
-  as tests: a Turing machine simulator and Rule 110, both checked against independent
-  plain-JS reference implementations, plus fib/ackermann/mutual recursion.
+  memoized outputs and equality-pruned change events; recompute is **O(affected
+  subgraph)**. Measured: a 10,000-node chain updates in ~17 ms (**≈560k node
+  updates/sec**).
+- **Turing complete**: recursion via lambda cells and function subgraphs (lazy `if` +
+  `call`), bounded `while` iteration. Proven by programs run as tests: a Turing
+  machine simulator and Rule 110, both verified against independent JS references.
 - **Automatically persistent or ephemeral variables**: `count = var(0)` is
-  session-only; `best = pvar(0)` auto-loads on startup and auto-saves on every write
-  (debounced) through a pluggable adapter — file on Node, localStorage in the browser.
-  Writes look identical either way; persistence is a property of the variable.
-- **One graph, two views**: a notebook cell *is* a graph node (type `expr`); its
-  dependencies are auto-wired from the free identifiers in its code. Primitive nodes
-  (`add`, `if`, `while`, `variable`, `call`, …) connect with explicit port edges.
-  Edit in either mode; the other updates live.
-- **React views from the language**: a cell named `view` built with `ui.*` produces a
-  serializable element tree that the frontend renders as real React components. Event
-  handlers are serializable actions (`set('count', count + 1)`) dispatched back into
-  the engine, which reactively rebuilds the view.
+  session-scoped; `best = pvar(0)` auto-loads on startup and auto-saves on write.
+  Persistence is a property of the variable — writes look identical.
+- **One graph, every surface**: a notebook cell *is* a graph node (type `expr`),
+  dependencies auto-wired from free identifiers. Edit in notebook, canvas, chat, or
+  MCP — everything updates live everywhere.
+- **UI in nodes**: any cell/node whose value is built with `ui.*` renders as real
+  React components inline (toggle `{}`/`ui` to see the raw spec). Event handlers are
+  serializable actions (`set('count', count + 1)`) dispatched back into the engine.
+- **LLM as a language primitive**: `llm(prompt, {system, model}?)` is an async
+  reactive source — `null` while pending, then the text flows through the graph;
+  results cache per node+prompt, and prompt changes re-request reactively.
+  `agent(conversation)` additionally lets Claude **edit the program** (create/
+  update/remove cells) via a tool. Both run server-side on the
+  [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk).
+- **The chat is dogfooded**: the assistant UI is ~6 Reflow cells — `chatMessages =
+  pvar([])` (persistent transcript), `chatReply = … agent(chatConvo) …`, and a
+  `ui.*` view. Ask it to "create a cell that…" and the node appears, live.
+- **MCP channels for Claude Code**: an MCP server exposes the running program —
+  `list_nodes / read_node / add_cell / update_cell / remove_cell / set_variable`,
+  plus **`subscribe(channel)`** (a channel = a node output) and long-polling
+  **`get_updates`** so an agent can react to data flowing through the graph.
 
 ## The language
 
-Cells are single pure expressions (`name = expr`), JS-flavoured:
+Cells are single pure expressions (`name = expression`), JS-flavoured:
 
 ```text
 count   = var(0)                          // ephemeral variable
-best    = pvar(0)                         // persistent variable (auto-saved/restored)
-doubled = count * 2                       // reactive: recomputes when count changes
+best    = pvar(0)                         // persistent (auto-saved/restored)
+doubled = count * 2                       // recomputes when count changes
 fib     = n => n < 2 ? n : fib(n-1) + fib(n-2)
-fibs    = map(range(10), i => fib(i))
-view    = ui.column(
-            ui.h1('Counter'),
-            ui.text('Count: ' + count),
-            ui.row(ui.button('+1', set('count', count + 1)))
-          )
+haiku   = llm('write a haiku about ' + topic) ?? '…thinking'
+view    = ui.column(ui.h1('Counter'),
+                    ui.text('Count: ' + count),
+                    ui.button('+1', set('count', count + 1)))
 ```
 
-Literals, arrays `[..]`, objects `{a: 1}`, lambdas `(a, b) => ...`, ternary, `&&`/`||`/`??`,
-member/index access, and a pure stdlib: `map filter reduce range len sum sort join split
-slice push assoc merge keys values get str num while(init, cond, body) …` and the `ui.*`
-builders. Mutual recursion between cells works (lambda-body references are late-bound and
-create no definition-order cycle). Iteration state is threaded functionally:
+Lambdas, ternary, structural `==`, arrays/objects, and a pure stdlib (`map filter
+reduce range len sum sort join split slice push assoc merge keys values get str num
+while(init, cond, body)`). Mutual recursion works (lambda-body references are
+late-bound). A Turing machine, from the test suite:
 
 ```text
 final = while({tape: {}, pos: 0, state: 'A', steps: 0},
-              s => s.state != 'H',
-              s => tmStep(s), 100000)      // a Turing machine, from the test suite
+              s => s.state != 'H', s => tmStep(s), 100000)
 ```
 
 ## Architecture
 
+**Code and data live together** in one hub process; every client is a peer:
+
 ```
-packages/core      the language + engine (no DOM deps)
-  src/expr/        lexer, Pratt parser, evaluator, free-variable analysis
-  src/engine.ts    reactive scheduler (topo order via Kahn, min-heap flush, cycle
-                   detection & recovery), name resolution, function-graph evaluator
-  src/stdlib.ts    pure stdlib, ui.* spec builders, set() actions
-  src/variables.ts VariableStore + persistence adapters (memory/localStorage; file
-                   adapter in src/persistence/file.ts, Node-only)
-  src/nodetypes.ts primitive node registry (add/if/while/variable/call/…)
-apps/web           React + Vite + @xyflow/react editor
-  Notebook / Canvas / Inspector / ViewRenderer, engine bridged via
-  useSyncExternalStore; graph doc auto-saved to localStorage
+                       ┌────────────────────────────────────┐
+  browser editor ──────┤  apps/server — the HUB             │
+   (SSE + ops)         │  · @reflow/core Engine (the graph) │
+                       │  · vars.json + graph.json persist  │
+  Claude Code ─────────┤  · llm()/agent() via Claude Agent  │
+   (MCP stdio bridge)  │    SDK, agent edits applied live   │
+                       │  · REST /api/state /api/op         │
+  curl / scripts ──────┤  · SSE /api/events (state stream)  │
+                       └────────────────────────────────────┘
 ```
 
-Design notes:
-
-- The reactive graph is **acyclic**; Turing-completeness lives in the *function layer*
-  (recursion + `while`), so evaluation always terminates or errors cleanly (call-depth
-  cap, iteration caps) — the editor never hangs.
-- Free identifiers referenced only inside lambda bodies are **deferred deps**: resolved
-  at call time, no topological edge (enabling mutual recursion), with change propagation
-  through a separate subscription channel that converges on cycles.
-- Errors are first-class per node: parse errors, eval errors, cycles, and upstream
-  errors propagate with provenance and recover automatically when fixed.
+- `packages/core` — the language + engine (parser, evaluator, scheduler, variables,
+  node registry, function graphs, llm/agent providers as injected interfaces). No DOM,
+  no network.
+- `apps/server` — hub (`src/hub.ts`), Claude SDK providers (`src/providers.ts`), MCP
+  server (`src/mcp.ts`), demo seed. The reactive graph stays acyclic; Turing-complete
+  recursion/iteration lives in the function layer with depth/iteration caps, so the
+  editor can never hang.
+- `apps/web` — React + Vite + @xyflow/react thin client: state mirrors in over SSE,
+  edits go back as ops.
 
 ## Run it
 
 ```bash
 pnpm install
-pnpm test        # 88 core tests: parser/eval/engine/variables/functions/programs/perf
-pnpm dev         # web editor at http://localhost:5199
-pnpm e2e         # 9 Playwright end-to-end tests (needs: pnpm --filter @reflow/web exec playwright install chromium)
+pnpm dev             # hub :5200 + editor :5199 (real Claude via Agent SDK auth)
+REFLOW_LLM_MOCK=1 pnpm dev:hub   # deterministic mock LLM/agent instead
+
+pnpm test            # 97 core tests
+pnpm e2e             # 12 Playwright end-to-end tests (mock hub, auto-started)
+pnpm verify:mcp      # MCP client end-to-end check (needs a running hub)
 ```
+
+Hook Claude Code up to the running program:
+
+```bash
+claude mcp add reflow -- pnpm --dir <repo>/apps/server mcp
+# then: subscribe to a channel, e.g. "subscribe to the count cell and tell me when it changes"
+```
+
+Models default to `claude-haiku-4-5` for `llm()` and `claude-opus-4-8` for the chat
+agent (`REFLOW_LLM_MODEL` / `REFLOW_AGENT_MODEL`, or per-call `{model}`).
 
 ## Verification
 
-- **Core (vitest, 88 tests)**: parser + evaluator semantics; incremental recompute
-  proofs (compute-count assertions); cycle detection/recovery; error propagation;
-  persistence round-trips through a real file; recursive/mutually-recursive programs;
-  Turing machine + Rule 110 vs JS references; performance bounds.
-- **E2E (Playwright, 9 tests)**: seeded app renders; view buttons dispatch actions and
-  update notebook + canvas live; cell add/edit/delete with inline errors; fib program
-  typed into the notebook; **pvar survives page reload while var resets**; palette +
-  inspector editing on the canvas; edge creation by dragging between ports; cross-mode
-  sync (edit in canvas, verify in notebook). No uncaught page errors allowed.
+- **Core (vitest, 97 tests)**: parser/evaluator semantics; incremental-recompute
+  proofs (compute-count assertions); cycle detection/recovery; error propagation with
+  provenance; persistence round-trips through real files; recursive + mutually
+  recursive programs; **Turing machine + Rule 110 vs independent JS references**;
+  llm()/agent() async semantics (dedupe, reactivity, error paths, graph edits);
+  performance bounds.
+- **E2E (Playwright, 12 tests)**: live values + inline UI rendering; action dispatch
+  through the hub; UI/raw toggling; cell editing with error recovery; fib typed into
+  the notebook; async llm() cells; **chat conversing, persisting across engine
+  restarts, and creating nodes via the agent**; pvar-vs-var restart semantics; canvas
+  editing, port-drag edge creation, cross-surface sync. Zero uncaught page errors.
+- **MCP (`verify:mcp`)**: real MCP client over stdio exercises every tool, including
+  subscribe → external change → get_updates long-poll delivery.
+- **Real-Claude spot checks**: `llm('Reply with exactly: pong')` → `"pong"`; chat
+  asked for "a cell named triple that multiplies count by 3" → agent created
+  `triple = count * 3`, which recomputed to 21 when count was set to 7.
