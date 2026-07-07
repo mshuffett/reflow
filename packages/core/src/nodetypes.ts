@@ -178,6 +178,24 @@ registerNodeType({
   },
 });
 
+/** Async LLM completion. Prompt arrives on a port (or param); output is null
+ * while the request is in flight and flips to the text when it lands. */
+registerNodeType({
+  type: "llm",
+  label: "LLM",
+  inputs: ["prompt"],
+  outputs: ["out", "status"],
+  compute: (ctx) => {
+    const prompt = ctx.inputs["prompt"];
+    if (typeof prompt !== "string") throw new EvalError("llm: input 'prompt' must be a string");
+    const opts: Record<string, unknown> = {};
+    if (typeof ctx.params["system"] === "string" && ctx.params["system"]) opts["system"] = ctx.params["system"];
+    if (typeof ctx.params["model"] === "string" && ctx.params["model"]) opts["model"] = ctx.params["model"];
+    const out = ctx.llm(prompt, opts);
+    return { out, status: out === null ? "loading" : "done" };
+  },
+});
+
 /** Function-graph plumbing nodes (only valid inside FunctionSpec bodies). */
 registerNodeType({
   type: "fn.param",

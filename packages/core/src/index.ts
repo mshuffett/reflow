@@ -19,10 +19,16 @@ export {
   type UiSpec,
 } from "./stdlib.ts";
 export type {
+  AgentProvider,
+  AgentRequest,
+  AgentResponse,
   ComputeCtx,
   EdgeSpec,
   FunctionSpec,
+  GraphEdit,
   GraphSpec,
+  LlmProvider,
+  LlmRequest,
   NodeSpec,
   NodeTypeDef,
 } from "./types.ts";

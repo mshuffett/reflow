@@ -2,12 +2,28 @@ import { EvalError, evaluate, type NameResolver } from "./expr/eval.ts";
 import { type Ast, freeVarsDetailed, parseCellText, parseExpr } from "./expr/parser.ts";
 import { getNodeType } from "./nodetypes.ts";
 import { isAction, STDLIB, type SetAction } from "./stdlib.ts";
-import type { ComputeCtx, EdgeSpec, FunctionSpec, GraphSpec, NodeSpec } from "./types.ts";
-import { deepEqual } from "./values.ts";
+import type {
+  AgentProvider,
+  ComputeCtx,
+  EdgeSpec,
+  FunctionSpec,
+  GraphEdit,
+  GraphSpec,
+  LlmProvider,
+  NodeSpec,
+} from "./types.ts";
+import { deepEqual, isPlainObject } from "./values.ts";
 import { type PersistenceAdapter, VariableStore } from "./variables.ts";
+
+type LlmEntry =
+  | { status: "pending" }
+  | { status: "done"; value: string }
+  | { status: "error"; error: string };
 
 interface RtNode {
   spec: NodeSpec;
+  /** Async request cache (llm calls), keyed by request hash. Not serialized. */
+  scratch: Map<string, LlmEntry> | null;
   ast: Ast | null;
   astError: string | null;
   /** expr cells of the form `name = var(init)` / `pvar(init)` declare variables. */
@@ -72,6 +88,10 @@ class Heap {
 
 export interface EngineOptions {
   adapter?: PersistenceAdapter | null;
+  /** Backend for the language's llm() function. Absent → llm() errors cleanly. */
+  llmProvider?: LlmProvider | null;
+  /** Backend for the language's agent() function (chat + graph edits). */
+  agentProvider?: AgentProvider | null;
 }
 
 let cellCounter = 0;
@@ -102,9 +122,20 @@ export class Engine {
   /** Instrumentation for tests and the perf benchmark. */
   stats = { computes: 0, flushes: 0 };
 
+  private llmProvider: LlmProvider | null;
+  private agentProvider: AgentProvider | null;
+
   constructor(opts: EngineOptions = {}) {
     this.vars = new VariableStore(opts.adapter ?? null);
     this.vars.onChange((name) => this.onVarChanged(name));
+    this.llmProvider = opts.llmProvider ?? null;
+    this.agentProvider = opts.agentProvider ?? null;
+  }
+
+  /** Externally invalidate a node (async results arriving, etc.). */
+  touch(id: string): void {
+    this.markDirty(id);
+    this.schedule();
   }
 
   // ---------------- graph editing ----------------
@@ -113,6 +144,7 @@ export class Engine {
     if (this.nodes.has(spec.id)) throw new Error(`Node '${spec.id}' already exists`);
     const rt: RtNode = {
       spec,
+      scratch: null,
       ast: null,
       astError: null,
       declKind: null,
@@ -674,6 +706,7 @@ export class Engine {
           this.globalResolver(),
           locals ? new Map(Object.entries(locals)) : undefined,
         ),
+      llm: this.makeLlm(rt),
     };
     return def.compute(ctx);
   }
@@ -700,10 +733,108 @@ export class Engine {
         }
         if (this.vars.has(name)) return this.vars.get(name);
         if (this.functions.has(name)) return (...args: unknown[]) => this.callFunction(name, args);
+        if (name === "llm") return this.makeLlm(rt);
+        if (name === "agent") return this.makeAgent(rt);
         if (name in STDLIB) return STDLIB[name];
         throw new EvalError(`'${name}' is not defined`);
       },
     };
+  }
+
+  /**
+   * llm() bound to a node: results cache on the node and arriving responses
+   * re-dirty it, so async completions flow through the graph like any change.
+   */
+  private makeLlm(rt: RtNode): (prompt: unknown, opts?: unknown) => string | null {
+    return (prompt: unknown, opts?: unknown) => {
+      if (typeof prompt !== "string") throw new EvalError("llm: prompt must be a string");
+      if (opts !== undefined && !isPlainObject(opts))
+        throw new EvalError("llm: options must be an object like {system, model}");
+      if (!this.llmProvider) throw new EvalError("llm: no LLM provider configured");
+      const o = (opts ?? {}) as { system?: unknown; model?: unknown };
+      const system = typeof o.system === "string" ? o.system : undefined;
+      const model = typeof o.model === "string" ? o.model : undefined;
+      const key = JSON.stringify([prompt, system ?? null, model ?? null]);
+      const scratch = (rt.scratch ??= new Map());
+      const entry = scratch.get(key);
+      if (!entry) {
+        scratch.set(key, { status: "pending" });
+        void this.llmProvider({ prompt, system, model }).then(
+          (text) => {
+            scratch.set(key, { status: "done", value: String(text) });
+            this.touch(rt.spec.id);
+          },
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            scratch.set(key, { status: "error", error: msg });
+            this.touch(rt.spec.id);
+          },
+        );
+        return null;
+      }
+      if (entry.status === "pending") return null;
+      if (entry.status === "error") throw new EvalError(`llm: ${entry.error}`);
+      return entry.value;
+    };
+  }
+
+  /**
+   * agent() bound to a node: like llm(), but the response may carry graph edits
+   * (create/update/remove cells), which are applied when it lands — this is how
+   * the in-language chat can create new nodes.
+   */
+  private makeAgent(rt: RtNode): (prompt: unknown, opts?: unknown) => string | null {
+    return (prompt: unknown, opts?: unknown) => {
+      if (typeof prompt !== "string") throw new EvalError("agent: prompt must be a string");
+      if (opts !== undefined && !isPlainObject(opts))
+        throw new EvalError("agent: options must be an object like {system, model}");
+      if (!this.agentProvider) throw new EvalError("agent: no agent provider configured");
+      const o = (opts ?? {}) as { system?: unknown; model?: unknown };
+      const system = typeof o.system === "string" ? o.system : undefined;
+      const model = typeof o.model === "string" ? o.model : undefined;
+      const key = "agent:" + JSON.stringify([prompt, system ?? null, model ?? null]);
+      const scratch = (rt.scratch ??= new Map());
+      const entry = scratch.get(key);
+      if (!entry) {
+        scratch.set(key, { status: "pending" });
+        void this.agentProvider({ prompt, system, model, graph: this.toJSON() }).then(
+          (res) => {
+            scratch.set(key, { status: "done", value: String(res.text ?? "") });
+            if (res.edits?.length) this.applyEdits(res.edits);
+            this.touch(rt.spec.id);
+          },
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            scratch.set(key, { status: "error", error: msg });
+            this.touch(rt.spec.id);
+          },
+        );
+        return null;
+      }
+      if (entry.status === "pending") return null;
+      if (entry.status === "error") throw new EvalError(`agent: ${entry.error}`);
+      return entry.value;
+    };
+  }
+
+  /** Apply agent-proposed edits; a malformed edit is skipped, never fatal. */
+  applyEdits(edits: GraphEdit[]): void {
+    for (const ed of edits) {
+      try {
+        if (ed.op === "addCell" && typeof ed.text === "string") {
+          this.addCell(ed.text);
+        } else if (ed.op === "updateCell") {
+          const id = this.nameToId.get(ed.name);
+          if (id) this.updateCell(id, ed.text);
+        } else if (ed.op === "removeCell") {
+          const id = this.nameToId.get(ed.name);
+          if (id) this.removeNode(id);
+        }
+      } catch {
+        // skip bad edit; the rest still apply
+      }
+    }
+    this.schedule();
   }
 
   /** Resolution outside cells (function bodies, while-node code): no cell access. */
@@ -792,6 +923,9 @@ export class Engine {
               const merged = new Map(argByParam);
               if (locals) for (const [k, v] of Object.entries(locals)) merged.set(k, v);
               return evaluate(parseExpr(code), this.globalResolver(), merged);
+            },
+            llm: () => {
+              throw new EvalError("llm() is not available inside function bodies (no node identity)");
             },
           });
         }

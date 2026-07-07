@@ -46,7 +46,36 @@ export interface ComputeCtx {
   getVar(name: string): unknown;
   /** Evaluate expression code with extra local bindings (cached AST). */
   evalExpr(code: string, locals?: Record<string, unknown>): unknown;
+  /** Async LLM call bound to this node: null while pending, text when done,
+   * throws on error. Results re-enter the graph via invalidation. */
+  llm(prompt: unknown, opts?: unknown): string | null;
 }
+
+export interface LlmRequest {
+  prompt: string;
+  system?: string;
+  model?: string;
+}
+
+export type LlmProvider = (req: LlmRequest) => Promise<string>;
+
+/** Graph edits an agent may return — applied by the engine when a response lands. */
+export type GraphEdit =
+  | { op: "addCell"; text: string }
+  | { op: "updateCell"; name: string; text: string }
+  | { op: "removeCell"; name: string };
+
+export interface AgentRequest extends LlmRequest {
+  /** Snapshot of the current program so the agent can read and edit it. */
+  graph: GraphSpec;
+}
+
+export interface AgentResponse {
+  text: string;
+  edits?: GraphEdit[];
+}
+
+export type AgentProvider = (req: AgentRequest) => Promise<AgentResponse>;
 
 export interface NodeTypeDef {
   type: string;
